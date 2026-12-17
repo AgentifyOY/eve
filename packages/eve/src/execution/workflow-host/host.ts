@@ -108,7 +108,12 @@ export const workflowHost: DurableHost = {
     const step = currentStep();
     if (step === undefined) return await run();
     const runId = getWorkflowMetadata().workflowRunId;
-    const name = onceStreamName(runId, `step:${step.stepId}:${step.attempt}:${label}`);
+    // Two sends in one copy can share a label; the nth ask in one copy is the nth in the other.
+    const asks = onceAsksInStep.get(step) ?? new Map<string, number>();
+    onceAsksInStep.set(step, asks);
+    const nth = asks.get(label) ?? 0;
+    asks.set(label, nth + 1);
+    const name = onceStreamName(runId, `step:${step.stepId}:${step.attempt}:${label}:${nth}`);
     const once = await runOnce((await getWorld()).streams, runId, name, run, {
       pollMs: ONCE_POLL_MS,
       waitMs: ONCE_IN_STEP_WAIT_MS,
@@ -151,6 +156,8 @@ export const workflowHost: DurableHost = {
 };
 
 const CLAIMED_STEP_POLL_MS = 1_000;
+/** Per running copy (Workflow makes one step metadata object per execution): asks per label. */
+const onceAsksInStep = new WeakMap<object, Map<string, number>>();
 const ONCE_POLL_MS = 250;
 /** As long as a copy that lost a session step's claim waits for the winner's lines. */
 const ONCE_IN_STEP_WAIT_MS = 5 * 60_000;

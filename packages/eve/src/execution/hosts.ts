@@ -91,7 +91,8 @@ export interface DurableHost {
   awaitClaimedStep(): Promise<void>;
   /**
    * Runs `run` once across the copies of the durable step attempt running now that ask with
-   * `label`, and returns its value to each. Outside a step it just runs.
+   * `label`, and returns its value to each. A copy's second ask with the same `label` is a second
+   * effect and runs again. Outside a step it just runs.
    */
   onceInStep(label: string, run: () => Promise<string>): Promise<string>;
   /**
@@ -195,7 +196,8 @@ export async function claimStepCopy(): Promise<boolean> {
 /**
  * Runs `run` once across the copies of the durable step attempt running now, and returns its
  * value to every copy: for an outside effect that doesn't go through the session publisher, such
- * as a post whose id the step goes on with. `label` tells apart the effects of one step.
+ * as a post whose id the step goes on with. `label` names the effect; a copy's nth ask with one
+ * `label` is matched to the nth ask in every other copy, so two separate effects never share a run.
  */
 export async function onceInStep(label: string, run: () => Promise<string>): Promise<string> {
   const durable = hosts().durable;
