@@ -1,3 +1,4 @@
+import { onceForHook } from "#execution/hosts.js";
 import { resumeRunnableHook } from "#execution/session-inbox/owner.js";
 import { z } from "#compiled/zod/index.js";
 import type { RouteContext } from "#public/definitions/channel.js";
@@ -112,10 +113,14 @@ export async function handleSessionCallbackRequest(
   if (result instanceof Response) return result;
 
   try {
-    await resumeRunnableHook(
-      token,
-      forwarded ?? { kind: "runtime-action-result", results: [result] },
-    );
+    const payload = forwarded ?? { kind: "runtime-action-result", results: [result] };
+    // A child may send one call's result twice (two copies of its step, or a lost
+    // acknowledgement). The parent takes the first; a later one is acknowledged and dropped.
+    if (result === undefined) await resumeRunnableHook(token, payload);
+    else
+      await onceForHook(token, `result:${result.callId}`, async () => {
+        await resumeRunnableHook(token, payload);
+      });
   } catch {
     return Response.json(
       { code: REMOTE_CALLBACK_NOT_PENDING, error: REMOTE_CALLBACK_NOT_PENDING_MESSAGE, ok: false },

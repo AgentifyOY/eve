@@ -25,7 +25,8 @@ import { defineMcpClientConnection } from "#public/definitions/connections/mcp.j
 import { loadContext } from "#context/container.js";
 import { ConnectionRegistryKey } from "#context/providers/connection.js";
 import { defineChannel, POST } from "#public/definitions/channel.js";
-import { claimFirstCopy, type ClaimStreams } from "#execution/step-copy-claim.js";
+import { claimFirstCopy } from "#execution/step-copy-claim.js";
+import { memoryClaimStreams } from "#internal/testing/memory-claim-streams.js";
 
 // A durable host's claim on the step copy running now, when a test runs two copies of one attempt.
 const copyClaims = vi.hoisted(() => ({ claim: undefined as (() => Promise<boolean>) | undefined }));
@@ -36,23 +37,6 @@ vi.mock("#execution/hosts.js", async (importOriginal) => {
     claimStepCopy: () => copyClaims.claim?.() ?? hosts.claimStepCopy(),
   };
 });
-
-/** A World's ordered streams in memory, each call yielding first so two copies interleave. */
-function memoryClaimStreams(): ClaimStreams {
-  const streams = new Map<string, Uint8Array[]>();
-  return {
-    async write(_runId, name, chunk) {
-      await new Promise((resolve) => setImmediate(resolve));
-      const bytes = typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk;
-      streams.set(name, [...(streams.get(name) ?? []), bytes]);
-    },
-    async getChunks(_runId, name, options) {
-      await new Promise((resolve) => setImmediate(resolve));
-      const chunks = (streams.get(name) ?? []).slice(0, options?.limit);
-      return { data: chunks.map((data) => ({ data })) };
-    },
-  };
-}
 
 // Non-turn session steps that lose their completion, or throw, and run again. Each test runs
 // the attempts a durable host would, in process: what an attempt wrote stays on the session's

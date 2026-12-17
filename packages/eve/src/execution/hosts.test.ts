@@ -86,6 +86,11 @@ function durableHost(name: string): DurableHost {
     stepAttempt: () => durable.attempt,
     claimStepCopy: async () => true,
     awaitClaimedStep: async () => {},
+    onceInStep: async (_label, run) => await run(),
+    onceForHook: async (_token, _key, run) => {
+      await run();
+      return true;
+    },
     callbackBaseUrl: () => durable.callbackBaseUrl,
     createRuntime: () => {
       throw new Error("no runtime in this test");
