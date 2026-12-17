@@ -8,7 +8,12 @@ import { resumeSignInCallback } from "#execution/session-inbox/owner.js";
 import { resumeSessionInbox } from "#execution/session-inbox/resume.js";
 import { resolveWorkflowCallbackBaseUrl } from "#execution/workflow-callback-url.js";
 import { createWorkflowRuntime } from "#execution/workflow-runtime.js";
-import { claimFirstCopy, stepClaimStreamName } from "#execution/step-copy-claim.js";
+import {
+  claimFirstCopy,
+  onceStreamName,
+  runOnce,
+  stepClaimStreamName,
+} from "#execution/step-copy-claim.js";
 import {
   findConnectionEventOwner,
   retireConnectionEventOwner,
@@ -99,6 +104,38 @@ export const workflowHost: DurableHost = {
       stepClaimStreamName(runId, step.stepId, step.attempt),
     );
   },
+  async onceInStep(label, run) {
+    const step = currentStep();
+    if (step === undefined) return await run();
+    const runId = getWorkflowMetadata().workflowRunId;
+    const name = onceStreamName(runId, `step:${step.stepId}:${step.attempt}:${label}`);
+    const once = await runOnce((await getWorld()).streams, runId, name, run, {
+      pollMs: ONCE_POLL_MS,
+      waitMs: ONCE_IN_STEP_WAIT_MS,
+    });
+    return once.value;
+  },
+  async onceForHook(token, key, run) {
+    const world = await getWorld();
+    const hook = await world.hooks.getByToken(token).catch(() => undefined);
+    // No hook, nothing to resume: `run` reports that as it would without this.
+    if (hook === undefined) {
+      await run();
+      return true;
+    }
+    const name = onceStreamName(hook.runId, `hook:${token}:${key}`);
+    const once = await runOnce(
+      world.streams,
+      hook.runId,
+      name,
+      async () => {
+        await run();
+        return "";
+      },
+      { pollMs: ONCE_POLL_MS, waitMs: ONCE_FOR_HOOK_WAIT_MS },
+    );
+    return once.ran;
+  },
   async awaitClaimedStep() {
     const step = currentStep();
     if (step === undefined) return;
@@ -114,6 +151,11 @@ export const workflowHost: DurableHost = {
 };
 
 const CLAIMED_STEP_POLL_MS = 1_000;
+const ONCE_POLL_MS = 250;
+/** As long as a copy that lost a session step's claim waits for the winner's lines. */
+const ONCE_IN_STEP_WAIT_MS = 5 * 60_000;
+/** A request stays well inside an HTTP timeout; one that gives up is told to send again. */
+const ONCE_FOR_HOOK_WAIT_MS = 10_000;
 
 function currentStep(): ReturnType<typeof getStepMetadata> | undefined {
   try {

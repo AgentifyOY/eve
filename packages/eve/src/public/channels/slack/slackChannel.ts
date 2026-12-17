@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { onceInStep } from "#execution/hosts.js";
 
 import type {
   ChannelEventContext,
@@ -1371,15 +1372,22 @@ async function receiveOnSlack(
     });
     // Upload-only posts return a file ID, not a message ts; always anchor the root first.
     const { files, ...rootMessage } = initialMessage;
-    const posted = await thread.post(rootMessage);
-    threadTs = posted.id;
-    if (files?.length) {
-      try {
-        await slack.uploadFiles(files);
-      } catch (error) {
-        log.warn("file upload after initial message post failed", { error });
-      }
-    }
+    // Workflow may run two copies of the step sending this: one posts the root, and both open the
+    // session on its thread.
+    threadTs = await onceInStep(
+      rootPostLabel(channelId, rootMessage, send.idempotencyKey),
+      async () => {
+        const posted = await thread.post(rootMessage);
+        if (files?.length) {
+          try {
+            await slack.uploadFiles(files);
+          } catch (error) {
+            log.warn("file upload after initial message post failed", { error });
+          }
+        }
+        return posted.id;
+      },
+    );
   }
 
   // Threadless proactive runs need distinct identities until their first
@@ -1415,6 +1423,12 @@ async function receiveOnSlack(
   return deps
     .from(slackContinuationToken({ channelId: channelId, threadTs: continuationThreadTs }))
     .send(message, { ...send, state });
+}
+
+/** Which root post of a step this is: its key, or what it posts where. */
+function rootPostLabel(channelId: string, message: unknown, idempotencyKey: string | undefined) {
+  const what = idempotencyKey === undefined ? JSON.stringify(message) : `key:${idempotencyKey}`;
+  return `slack-root:${channelId}:${createHash("sha256").update(what).digest("hex")}`;
 }
 
 function threadlessIdentityFromKey(idempotencyKey: string): string {

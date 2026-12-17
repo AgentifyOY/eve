@@ -11,6 +11,7 @@ import {
   mockChannelContext,
   type ObservedChannelDelivery,
 } from "#internal/testing/mocks/mock-channel-operations.js";
+import { memoryClaimStreams } from "#internal/testing/memory-claim-streams.js";
 import { mockAgentRouteArgs } from "#internal/testing/mocks/mock-route-args.js";
 import { decodeSlackApiBody } from "#internal/testing/slack-api-body.js";
 import {
@@ -26,6 +27,30 @@ import {
   type SlackInboundMessageContext,
 } from "#public/channels/slack/slackChannel.js";
 import type { SlackMessage, SlackMessageEdit } from "#public/channels/slack/inbound.js";
+
+// Two copies of one durable step attempt, as Workflow 5.8 may run: while `streams` is set, the
+// step's once-only effects claim on these in-memory streams, as the Workflow host does.
+const stepCopies = vi.hoisted(() => ({
+  streams: undefined as import("#execution/step-copy-claim.js").ClaimStreams | undefined,
+  // The old behavior: every copy runs the effect.
+  unfenced: false,
+}));
+vi.mock("#execution/hosts.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("#execution/hosts.js")>();
+  const { runOnce } = await import("#execution/step-copy-claim.js");
+  return {
+    ...actual,
+    onceInStep: async (label: string, run: () => Promise<string>) => {
+      const streams = stepCopies.streams;
+      if (streams === undefined || stepCopies.unfenced) return await run();
+      const once = await runOnce(streams, "wrun_1", `step_1:1:${label}`, run, {
+        pollMs: 1,
+        waitMs: 5_000,
+      });
+      return once.value;
+    },
+  };
+});
 
 const SIGNING_SECRET = "test-signing-secret";
 
@@ -52,6 +77,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stepCopies.streams = undefined;
+  stepCopies.unfenced = false;
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -660,6 +687,57 @@ describe("slackChannel thread history", () => {
           ),
         );
       }
+    },
+  );
+
+  it.each([
+    { fenced: true, posts: 1, threads: ["C01:1700000001.000001"] },
+    { fenced: false, posts: 2, threads: ["C01:1700000001.000001", "C01:1700000001.000002"] },
+  ])(
+    "posts the root once when two copies of the sending step run at once (fenced: $fenced)",
+    async ({ fenced, posts, threads }) => {
+      stepCopies.streams = memoryClaimStreams();
+      stepCopies.unfenced = !fenced;
+      let posted = 0;
+      const slackApi = fetchMock.getMockImplementation() as (
+        request: string | URL | Request,
+        init?: RequestInit,
+      ) => Promise<Response>;
+      fetchMock.mockImplementation(async (request: string | URL | Request, init?: RequestInit) => {
+        if (!String(request).endsWith("chat.postMessage")) return await slackApi(request, init);
+        posted += 1;
+        return Response.json({ ok: true, ts: `1700000001.00000${posted}` });
+      });
+      const channel = slackChannel({
+        credentials: { botToken: "xoxb-test" },
+        async onEvent(ctx) {
+          await ctx.send("follow up", {
+            auth: null,
+            idempotencyKey: "alice-weekly-update",
+            target: { channelId: "C01", initialMessage: { text: "Alice's weekly update" } },
+          });
+        },
+      });
+      const send = vi.fn().mockResolvedValue({ sessionId: "s1" });
+      // Each copy runs the step's `onEvent`; distinct event ids keep the route's own dedupe out.
+      const copy = (eventId: string) =>
+        firePost(
+          channel,
+          signed(
+            JSON.stringify({
+              event: { type: "reaction_added", user: "U01" },
+              event_id: eventId,
+              team_id: "T01",
+              type: "event_callback",
+            }),
+          ),
+          send,
+        );
+
+      await Promise.all([copy("EvCopy1"), copy("EvCopy2")]);
+
+      expect(slackCalls("chat.postMessage")).toHaveLength(posts);
+      expect(new Set(send.mock.calls.map(([address]) => address))).toEqual(new Set(threads));
     },
   );
 

@@ -3,6 +3,35 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const resumeRunnableHook = vi.hoisted(() => vi.fn());
 vi.mock("#execution/session-inbox/owner.js", () => ({ resumeRunnableHook }));
 
+// The parent's World streams, as the Workflow host keeps them; `unfenced` is the old route.
+const parentRun = vi.hoisted(() => ({
+  streams: undefined as import("#execution/step-copy-claim.js").ClaimStreams | undefined,
+  unfenced: false,
+}));
+vi.mock("#execution/hosts.js", async () => {
+  const { runOnce } = await import("#execution/step-copy-claim.js");
+  return {
+    onceForHook: async (token: string, key: string, run: () => Promise<void>) => {
+      if (parentRun.streams === undefined || parentRun.unfenced) {
+        await run();
+        return true;
+      }
+      const once = await runOnce(
+        parentRun.streams,
+        "wrun_parent",
+        `${token}:${key}`,
+        async () => {
+          await run();
+          return "";
+        },
+        { pollMs: 1, waitMs: 5_000 },
+      );
+      return once.ran;
+    },
+  };
+});
+
+import { memoryClaimStreams } from "#internal/testing/memory-claim-streams.js";
 import { handleSessionCallbackRequest } from "#subagents/callback-route.js";
 
 const position = { sequence: 1, stepIndex: 0, turnId: "child-turn" };
@@ -200,5 +229,51 @@ describe("handleSessionCallbackRequest from a protocol 2 child", () => {
       error: "Session callback not pending.",
       ok: false,
     });
+  });
+});
+
+describe("handleSessionCallbackRequest given one call's result twice", () => {
+  const result = {
+    callId: "delegate",
+    kind: "turn.completed",
+    outcome: {
+      kind: "parked",
+      result: { kind: "succeeded", output: "Alice's report" },
+      usageDelta: { cacheReadTokens: 0, cacheWriteTokens: 0, inputTokens: 0, outputTokens: 0 },
+    },
+    output: "Alice's report",
+    sessionId: "child-session",
+    subagentName: "researcher",
+  };
+
+  beforeEach(() => {
+    parentRun.streams = memoryClaimStreams();
+    parentRun.unfenced = false;
+    resumeRunnableHook.mockReset();
+    resumeRunnableHook.mockImplementation(async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+    });
+  });
+
+  it.each([
+    { fenced: true, settled: 1 },
+    { fenced: false, settled: 2 },
+  ])("settles the call once (fenced: $fenced)", async ({ fenced, settled }) => {
+    parentRun.unfenced = !fenced;
+
+    const responses = await Promise.all([post(result), post(result)]);
+
+    expect(responses.map((response) => response.status)).toEqual([202, 202]);
+    expect(resumeRunnableHook).toHaveBeenCalledTimes(settled);
+  });
+
+  it("takes a result sent again after the parent wasn't waiting for it yet", async () => {
+    resumeRunnableHook.mockRejectedValueOnce(new Error("hook not found"));
+
+    expect((await post(result)).status).toBe(404);
+    expect((await post(result)).status).toBe(202);
+    expect((await post(result)).status).toBe(202);
+
+    expect(resumeRunnableHook).toHaveBeenCalledTimes(2);
   });
 });

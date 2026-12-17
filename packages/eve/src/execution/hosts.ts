@@ -90,6 +90,16 @@ export interface DurableHost {
    */
   awaitClaimedStep(): Promise<void>;
   /**
+   * Runs `run` once across the copies of the durable step attempt running now that ask with
+   * `label`, and returns its value to each. Outside a step it just runs.
+   */
+  onceInStep(label: string, run: () => Promise<string>): Promise<string>;
+  /**
+   * Runs `run` once for `key` on the run that holds hook `token`, across requests. `false` when an
+   * earlier request already ran it, or one running now does.
+   */
+  onceForHook(token: string, key: string, run: () => Promise<void>): Promise<boolean>;
+  /**
    * The base URL the session whose step runs now is called back at (its sign-in callbacks),
    * or `undefined` outside one of its steps.
    */
@@ -180,6 +190,31 @@ export function isRetriedStep(): boolean {
  */
 export async function claimStepCopy(): Promise<boolean> {
   return (await hosts().durable?.claimStepCopy()) ?? true;
+}
+
+/**
+ * Runs `run` once across the copies of the durable step attempt running now, and returns its
+ * value to every copy: for an outside effect that doesn't go through the session publisher, such
+ * as a post whose id the step goes on with. `label` tells apart the effects of one step.
+ */
+export async function onceInStep(label: string, run: () => Promise<string>): Promise<string> {
+  const durable = hosts().durable;
+  return durable === undefined ? await run() : await durable.onceInStep(label, run);
+}
+
+/**
+ * Runs `run` once for `key` on the run holding hook `token`, however many requests ask: `false`
+ * for a request that found it already ran. A run that throws counts as not run.
+ */
+export async function onceForHook(
+  token: string,
+  key: string,
+  run: () => Promise<void>,
+): Promise<boolean> {
+  const durable = hosts().durable;
+  if (durable !== undefined) return await durable.onceForHook(token, key, run);
+  await run();
+  return true;
 }
 
 /** How long a copy that lost its step's claim waits for the copy that won it to end the step. */
